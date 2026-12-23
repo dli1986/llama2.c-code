@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+# local build outputs, downloaded weights and datasets
+/run
+/runq
+/stories*.bin
+/data/

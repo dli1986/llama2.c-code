@@ -1,5 +1,14 @@
 /* Inference for Llama-2 Transformer model in pure C */
 
+/*
+ * 【笔记】本地学习注释，不属于上游代码。
+ *   【笔记】= 确认过的理解；【纠正】= 讨论中改正过的说法（原来 / 实际）。
+ *   例子里的数字都来自 stories15M.bin 的文件头（已核对）：
+ *       dim 288, hidden_dim 768, n_layers 6, n_heads 6, n_kv_heads 6,
+ *       vocab_size 32000, seq_len 256  =>  head_size 48, kv_dim 288
+ *   加注释后行号和上游不同；STUDY_NOTES 和站点里写的 Lxxx 指上游 karpathy/llama2.c@350e04f。
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -16,6 +25,12 @@
 // ----------------------------------------------------------------------------
 // Transformer model
 
+/*
+ * 【纠正】
+ *   原来：dim、kv_dim 都可以叫 hidden dim。
+ *   实际：dim、kv_dim 是"特征维"；这里的 hidden_dim 专指 FFN 中间层的宽度（stories15M 是 768）。
+ *       kv_dim 不在 Config 里，由 dim * n_kv_heads / n_heads 现算（见 forward 开头）。
+ */
 typedef struct {
     int dim; // transformer dimension
     int hidden_dim; // for ffn layers
@@ -47,6 +62,21 @@ typedef struct {
     float* wcls;
 } TransformerWeights;
 
+/*
+ * 【笔记】RunState = forward 过程中用到的运行时内存，和权重文件无关（权重是下面 mmap 进来的只读文件）。
+ *
+ *     field                   memory    lives for     作用
+ *     x                       calloc    one forward   主干（残差流）：开头复制 embedding 行，6 层都往上加
+ *     xb xb2 hb hb2 q att     calloc    one layer     草稿：每层反复覆写（xb 每层被写 4 次）
+ *     logits                  calloc    one forward   输出：对位置 pos + 1 的预测
+ *     key_cache value_cache   calloc    all tokens    唯一跨 token 保留的状态
+ *     k v                     (none)    one layer     游标：每层重新指向这一层 cache 的第 pos 行
+ *
+ * 【纠正】
+ *   原来：x、xb、xb2 都是临时计算用的 buffer。
+ *   实际：xb、xb2 是草稿；x 是这次 forward 的主干，每层只往上加。
+ *       下一次 forward 开头 x 会被覆盖，所以 x 也不跨 token 保存任何东西。
+ */
 typedef struct {
     // current wave of activations
     float *x; // activation at current time stamp (dim,)
@@ -83,6 +113,16 @@ void malloc_run_state(RunState* s, Config* p) {
     s->hb = calloc(p->hidden_dim, sizeof(float));
     s->hb2 = calloc(p->hidden_dim, sizeof(float));
     s->q = calloc(p->dim, sizeof(float));
+    /*
+     * 【笔记】KV cache 按容量一次预留：每层 seq_len 行、每行 kv_dim 个 float，K、V 各一份。
+     *     stories15M: 6 * 256 * 288 * 4 B = 1,769,472 B per cache; K + V = 3,538,944 B (3.375 MiB)
+     *   容量只由 Config 决定。权重文件里没有 k、v，只有算它们用的 Wk、Wv。
+     *   seq_len 是位置上限（相当于 llama.cpp 的 -c），不是一次处理几个 token（-ub；run.c 永远是 1）。
+     *   RunState 里的注释写 (layer, seq_len, dim)，以这里为准：最后一维是 kv_dim（MHA 时等于 dim）。
+     *   这么大的 calloc，glibc 用 mmap 要匿名内存，物理页第一次写入时才分配。同样大小实测
+     *   （glibc 2.39，匿名 RSS）：calloc 后 +2 页，写 3 个 token * 6 层后 +10 页，全部写满 +854 页。
+     *   k、v 不在这里分配：它们是 forward 里指向 cache 的游标，free_run_state 也不释放它们。
+     */
     s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
     s->value_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
     s->att = calloc(p->n_heads * p->seq_len, sizeof(float));
@@ -108,6 +148,35 @@ void free_run_state(RunState* s) {
     free(s->value_cache);
 }
 
+/*
+ * 【笔记】权重文件按"类型"分块，不是按"层"分块：
+ *     [header][emb][rms_att L0..L5][wq L0..L5][wk L0..L5][wv ...][wo ...]
+ *     [rms_ffn L0..L5][w1 ...][w2 ...][w3 ...][rms_final][freq_cis_real][freq_cis_imag]
+ *   export.py 的 legacy_export 给每种权重单独写一个 for layer 循环，所以同类型的 6 层挨在一起；
+ *   每层自己的矩阵仍是完整、连续的 [out, in]。于是每种权重只记一个基址，
+ *   第 l 层 = 基址 + l * 一层大小（forward 里的 + l*dim、+ l*dim*dim、+ l*dim*kv_dim ...）。
+ *
+ *   stories15M 的起始字节（最后一行正好等于文件大小）：
+ *       header                         0 ..
+ *       token_embedding_table         28 ..   [32000, 288]，一行 1152 B
+ *       rms_att_weight        36,864,028 ..
+ *       wq                    36,870,940 ..   每层 [288, 288]
+ *       wk                    38,861,596 ..   每层 [kv_dim, dim] = [288, 288]
+ *       wv                    40,852,252 ..
+ *       wo                    42,842,908 ..
+ *       rms_ffn_weight        44,833,564 ..
+ *       w1                    44,840,476 ..   每层 [hidden_dim, dim] = [768, 288]
+ *       w2                    50,148,892 ..   每层 [dim, hidden_dim] = [288, 768]
+ *       w3                    55,457,308 ..   每层 [768, 288]
+ *       rms_final_weight      60,765,724 ..   之后两块 freq_cis 在下面被跳过
+ *       (end of file)         60,816,028
+ *
+ * 【纠正】
+ *   原来：每层的 rms、Wq、Wk、Wv 连续存在一起，和训练时的结构一致。
+ *   实际：同类型的所有层存在一起。训练时每层是独立的张量，这个顺序是 export.py 写文件时定的。
+ *   原来：Wk 一层是 n_kv_heads * dim。
+ *   实际：Wk 一层是 [kv_dim, dim]，kv_dim = n_kv_heads * head_size（stories15M 里是 288，正好等于 dim）。
+ */
 void memory_map_weights(TransformerWeights *w, Config* p, float* ptr, int shared_weights) {
     int head_size = p->dim / p->n_heads;
     // make sure the multiplications below are done in 64bit to fit the parameter counts of 13B+ models
@@ -155,6 +224,8 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     // memory map the Transformer weights into the data pointer
     *fd = open(checkpoint, O_RDONLY); // open in read only mode
     if (*fd == -1) { fprintf(stderr, "open failed!\n"); exit(EXIT_FAILURE); }
+    // 【笔记】PROT_READ：权重只读映射。所以 forward 开头要把 embedding 行 memcpy 到 x，
+    //     不能让 x 直接指向表里那一行（x 之后会被 += 改写，直接写会段错误）。
     *data = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
     if (*data == MAP_FAILED) { fprintf(stderr, "mmap failed!\n"); exit(EXIT_FAILURE); }
     float* weights_ptr = *data + sizeof(Config)/sizeof(float);
@@ -214,6 +285,14 @@ void softmax(float* x, int size) {
     }
 }
 
+/*
+ * 【笔记】W (d,n) 表示按 [out, in] = [d, n] 存：第 i 行是第 i 个输出通道，连续 n 个 float。
+ *   w[i * n + j] 就是 stride (n, 1) 的偏移；最内层循环 j 沿连续内存走，所以快。
+ *   同一个 y = W x，若按 [in, out] 存又保持这个循环顺序，就变成跨步读，实测慢 20-40 倍；
+ *   交换两层循环（axpy 写法）又能连续。-O3 下这个点积只向量化了乘法（1 条 vmulps），
+ *   加法仍是 8 条按顺序的 vaddss；-Ofast 允许改加法顺序，才用 vaddps。
+ *   xout 不能和 x 是同一块内存：算 xout[i] 要读全部 x[j]，边算边写会读到改过的值。
+ */
 void matmul(float* xout, float* x, float* w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
     // by far the most amount of time is spent inside this little function
@@ -228,6 +307,15 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
     }
 }
 
+/*
+ * 【笔记】forward(token, pos) 只处理位置 pos 上的 1 个 token。prefill 和 decode 调用的是同一个函数，
+ *   阶段只在 generate() 里区分。
+ *   token 是这个位置的输入：pos 0 是 BOS（id 1）；之后是上一步的 next（prompt 里的下一个，或 sample 出的）。
+ *   返回的 logits 预测的是位置 pos + 1 的 token。跨 token 留下来的只有 KV cache。
+ * 【纠正】
+ *   原来：token 就是下一个预测出来的数。
+ *   实际：进 forward 时它是输入；它等于上一步的预测，只是因为 generate() 里 token = next。
+ */
 float* forward(Transformer* transformer, int token, int pos) {
 
     // a few convenience variables
@@ -241,27 +329,68 @@ float* forward(Transformer* transformer, int token, int pos) {
     int hidden_dim =  p->hidden_dim;
     int head_size = dim / p->n_heads;
 
+    /*
+     * 【笔记】token 只是整数 id；embedding 表给 32000 个 token 各存了一行 dim 个 float。
+     *   content_row 指向表内第 token 行（stories15M：文件第 28 + token * 1152 字节起）：
+     *       token 1     BOS        -> 1,180
+     *       token 9038  ' Once'    -> 10,411,804
+     *   用 memcpy 而不是让 x 指过去：表是只读映射，而 x 之后要被 += 改写；这张表还要反复用
+     *   （同一个 token 会再出现；stories15M 的分类头 wcls 就是这张表）。
+     *   这一行只代表 token 本身：位置信息来自 RoPE，前文信息来自 attention 读 KV cache。
+     * 【纠正】
+     *   原来：content_row 是跨过 embedding 表之后，再去找每个 token 对应的内存。
+     *   实际：表紧跟在 28 B 文件头后面，content_row 落在表里面；表后面的各层权重这里碰不到。
+     *   原来：BOS 之后采样出的是 9032（"Once"）。
+     *   实际：是 9038（' Once'，带前导空格）；9032 是 ' italiano'。decode() 在 BOS 之后去掉了前导空格。
+     */
     // copy the token embedding into x
     float* content_row = w->token_embedding_table + token * dim;
-    memcpy(x, content_row, dim*sizeof(*x));
+    memcpy(x, content_row, dim*sizeof(*x));// shape: [dim]
 
     // forward all the layers
     for(unsigned long long l = 0; l < p->n_layers; l++) {
 
         // attention rmsnorm
+        // 【笔记】+ l*dim：同类型的 6 层连续存放，第 l 层 = 基址 + l * 一层大小（见 memory_map_weights）。
+        //     结果写进 xb 而不是 x：后面的残差要用原来的 x（x + f(norm(x))）。
         rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);
 
         // key and value point to the kv cache
+        /*
+         * 【笔记】s->k、s->v 是游标，不占内存：每层重新指向这一层 cache 的第 pos 行，
+         *   下面的 matmul 直接把 k、v 写进 cache，中间不经过别的 buffer。
+         *   loff = l * seq_len * kv_dim：跳过前 l 层各自完整的 K 块（每层按 seq_len 行预留）。
+         *       stories15M: layer l starts at l * 73,728 floats; row pos adds pos * 288
+         *   一层 cache = [seq_len, kv_dim] = [seq_len, n_kv_heads, head_size]，stride (kv_dim, head_size, 1)：
+         *   行是位置，一个 kv 头是每行里宽 head_size 的一段（一条列带）。头沿特征切，和位置无关。
+         * 【纠正】
+         *   原来：loff 相当于 prefill 的理论容量计算公式。
+         *   实际：它是"一层的预留容量 * l"；这份预留在启动时就按 seq_len 分好，prefill 和 decode 共用。
+         *   原来：一个头的 K 按 cache line 看是 [head_size, seq_len]。
+         *   实际：内存里没有转置；同一个头相邻两行隔 kv_dim 个 float，手算写的 K^T 只是记法。
+         */
         int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
         s->k = s->key_cache + loff + pos * kv_dim;
         s->v = s->value_cache + loff + pos * kv_dim;
 
         // qkv matmuls for this position
-        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
-        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
-        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
+        /*
+         * 【纠正】下面 //shape 注释里的 w->wq [indim, outdim] 是 x @ W 的读法（和手算一致）；
+         *   内存里每层实际存的是 [outdim, indim]，matmul 做的是 W @ x：W 的第 i 行点乘 xb。
+         * 【笔记】Wk 的第 j 行算出 k 的第 j 个数，也就是 cache 这一行的第 j 列：
+         *   在 Wk 里一个头是"一段行"，到了 cache 里变成"一条列带"。
+         */
+        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);//shape: s->xb [indim] @ w->wq [indim, outdim] -> s->q [outdim]
+        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);//shape: s->xb [indim] @ w->wk [indim, outkv_dim] -> s->k [kv_dim]
+        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);//shape: s->xb [indim] @ w->wv [indim, outkv_dim] -> s->v [kv_dim]
 
         // RoPE relative positional encoding: complex-valued rotate q and k in each head
+        /*
+         * 【笔记】就地旋转 s->q 和 s->k；s->k 指向 cache 的第 pos 行，所以 cache 里存的是转过的 k。
+         *   v 从不旋转。pos 0 时旋转角 pos * freq = 0，k 不变。
+         *   toy 实测：同一个 token 在 pos 1 和 pos 3 出现，第 0 层的 V 两行完全相同，
+         *   K 的两行差一个 (3 - 1) * freq 的旋转。
+         */
         for (int i = 0; i < dim; i+=2) {
             int head_dim = i % head_size;
             float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
@@ -279,6 +408,14 @@ float* forward(Transformer* transformer, int token, int pos) {
         }
 
         // multihead attention. iterate over all heads
+        /*
+         * 【笔记】头 h 的 q 是 s->q 里从 h * head_size 开始的一段：头沿输出维切，切头不搬数据。
+         *   q 头 h 读第 h / kv_mul 个 kv 头：相邻的 kv_mul 个 q 头一组（不是 h % n_kv_heads）。
+         *   stories15M 是 MHA（n_kv_heads = n_heads，kv_mul = 1）；GQA 时才有多个 q 头共用一个 kv 头。
+         *   att 每个头预留 seq_len 个分数：头 h 从 h * seq_len 开始（不是 head_size * seq_len）。
+         *   t <= pos 是 causal mask 的逐 token 写法：未来位置的 k 还没写进 cache，根本不读。
+         *   一次算整段 prompt（批量 prefill）时，要换成下三角 mask：上三角加 -inf 再 softmax。
+         */
         int h;
         #pragma omp parallel for private(h)
         for (h = 0; h < p->n_heads; h++) {
@@ -304,6 +441,7 @@ float* forward(Transformer* transformer, int token, int pos) {
             softmax(att, pos + 1);
 
             // weighted sum of the values, store back into xb
+            // 【笔记】各头的输出直接写进 xb 的第 h 段：这时 xb 里的 rmsnorm 结果已经被 Wq、Wk、Wv 用完了。
             float* xb = s->xb + h * head_size;
             memset(xb, 0, head_size * sizeof(float));
             for (int t = 0; t <= pos; t++) {
@@ -319,6 +457,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         }
 
         // final matmul to get the output of the attention
+        // 【笔记】输出放 xb2：matmul 的输出不能和输入 xb 是同一块内存。
         matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
 
         // residual connection back into x
@@ -331,6 +470,7 @@ float* forward(Transformer* transformer, int token, int pos) {
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
+        // 【笔记】hb、hb2 长 hidden_dim（FFN 宽度，stories15M 是 768），不是 dim。
         matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
         matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
 
@@ -345,6 +485,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         }
 
         // final matmul to get the output of the ffn
+        // 【笔记】输入是 hb，输出放回 xb：同样是输出不能覆盖输入。
         matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
 
         // residual connection
@@ -354,9 +495,12 @@ float* forward(Transformer* transformer, int token, int pos) {
     }
 
     // final rmsnorm
+    // 【笔记】这次就地写 x：后面没有残差了，不需要保留原来的 x。
     rmsnorm(x, x, w->rms_final_weight, dim);
 
     // classifier into logits
+    // 【笔记】stories15M 共享权重：wcls 就是 embedding 表。forward 开头取其中一行，结尾和整张表相乘。
+    //     prompt 阶段（下一个 token 已知时）这里算出的 logits 会被 generate() 丢掉，这次 matmul 白算。
     matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
     return s->logits;
 }
@@ -415,6 +559,11 @@ void free_tokenizer(Tokenizer* t) {
     free(t->sorted_vocab);
 }
 
+/*
+ * 【笔记】这里的 decode() 是反分词：token id -> 文字片段，和推理里的"decode 阶段"无关。
+ *   llama.cpp 里对应它的是 llama_token_to_piece()；llama_decode() 才是跑一次前向（prompt 和生成都用它）。
+ *   上一个 token 是 BOS 时去掉前导空格：' Once'（9038）显示成 "Once"。
+ */
 char* decode(Tokenizer* t, int prev_token, int token) {
     char *piece = t->vocab[token];
     // following BOS (1) token, sentencepiece decoder strips any leading whitespace (see PR #89)
@@ -731,6 +880,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     if (prompt == NULL) { prompt = empty_prompt; }
 
     // encode the (string) prompt into tokens sequence
+    // 【笔记】不给 prompt 时 encode("") 只产生 BOS，num_prompt_tokens = 1：从 pos 0 起 logits 就拿来采样。
     int num_prompt_tokens = 0;
     int* prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int)); // +3 for '\0', ?BOS, ?EOS
     encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
@@ -750,6 +900,16 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         float* logits = forward(transformer, token, pos);
 
         // advance the state machine
+        /*
+         * 【笔记】prefill / decode 只在这里区分，forward() 本身不知道。设 prompt 有 n 个 token：
+         *     pos 0 .. n-2   prefill          下一个 token 已知，直接取 prompt；logits 算完就丢
+         *     pos n-1        prefill (last)   输入最后一个 prompt token，logits 采样出第一个新 token
+         *     pos >= n       decode           输入上一步采样出的 token
+         *   prefill 真正的产物是每层 KV cache 的第 0 .. n-1 行。
+         * 【纠正】
+         *   原来：这个 if 恰好在 prefill 和 decode 的分界处切换。
+         *   实际：差一位。pos = n - 1 仍属于 prefill，但它的 logits 要拿来采样。
+         */
         if (pos < num_prompt_tokens - 1) {
             // if we are still processing the input prompt, force the next prompt token
             next = prompt_tokens[pos + 1];
@@ -766,6 +926,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         char* piece = decode(tokenizer, token, next);
         safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
         fflush(stdout);
+        // 【笔记】这一步的输出变成下一步的输入：下一次 forward 会取 embedding 表的第 next 行。
         token = next;
 
         // init the timer here because the first iteration can be slower
@@ -944,6 +1105,7 @@ int main(int argc, char *argv[]) {
     // build the Transformer via the model .bin file
     Transformer transformer;
     build_transformer(&transformer, checkpoint_path);
+    // 【笔记】steps 默认 256（-n），这里只用 seq_len 做上限；stories15M 的 seq_len 恰好也是 256。
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len; // override to ~max length
 
     // build the Tokenizer via the tokenizer .bin file
@@ -965,6 +1127,8 @@ int main(int argc, char *argv[]) {
     }
 
     // memory and file handles cleanup
+    // 【笔记】free_transformer 里 munmap 权重文件、free_run_state 释放 KV cache 等 RunState buffer，
+    //     都在进程退出前显式完成。
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);
